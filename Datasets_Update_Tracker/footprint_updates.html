@@ -58,6 +58,7 @@ const DATASETS = [
     labels: { "Shape.STArea()": "Footprint area (sq ft)", "Shape.STLength()": "Perimeter (ft)" },
     summary: ["STATUS", "STRUCTURE", "CAPTUREMETH", "COMMENTS"],   // shown for added/removed entries
     detectChanges: true,   // the City publishes no edit date for buildings, so record when this page first sees the data change
+    noun: "buildings",
   },
   {
     key: "trees", storeKey: "baseline-trees", title: "Trees",
@@ -68,7 +69,21 @@ const DATASETS = [
     editDate: "last_edited_date",                          // the City records when each tree was edited
     ignore: ["last_edited_date", "last_edited_user"],     // change on every edit; shown as "Edited on" instead
   },
+  {
+    // Used on the map for the historic landmark "quick facts". Small (about 70 entries), so outlines are tracked too.
+    key: "historic", storeKey: "baseline-historic", title: "Historic Properties",
+    layer: `${SERVER}/Community/MapServer/13`,
+    item: "https://www.arcgis.com/home/item.html?id=7b0407feca3e4f47bfe54559b9c1dd5d&dataTabView=table",
+    labels: { DESCRIP: "Historic name", LOCATION: "Address on the register", YEARBUILT: "Year built",
+              LOCAL_REGISTER: "Sioux Falls local register", LOCAL_REG_DATE: "Local register date",
+              NATIONAL_REGISTER: "National Register of Historic Places", NATIONAL_REG_DATE: "National Register date",
+              "Shape.STArea()": "Parcel area (sq ft)", "Shape.STLength()": "Perimeter (ft)" },
+    summary: ["DESCRIP", "LOCATION", "YEARBUILT", "LOCAL_REGISTER", "NATIONAL_REGISTER"],
+    detectChanges: true, noun: "historic properties",
+    geometry: true,        // compare each entry's boundary, not just its attributes
+  },
 ];
+const OUTLINE = "__outline";   // pseudo-variable holding a fingerprint of an entry's boundary
 const DB = "sf-footprints", STORE = "snapshots";
 const SHOW_MAX = 300;   // rows shown per dataset; the CSV has everything
 
@@ -88,6 +103,23 @@ const q = (ds, params) => ds.layer + "/query?" + new URLSearchParams({ f: "json"
 const recordUrl = (ds, id) => q(ds, { where: `OBJECTID=${id}`, outFields: "*", returnGeometry: false, f: "pjson" });
 const cite = (ds, id) => `<a href="${esc(recordUrl(ds, id))}" target="_blank" rel="noopener" title="View this record on the City of Sioux Falls server">${esc(id)}</a>`;
 
+// Short, stable hash of a string (used for data and outline fingerprints).
+function hashStr(s) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(16) + (h1 >>> 0).toString(16);
+}
+// Boundary fingerprint: coordinates rounded to 0.01 map units so tiny server rounding isn't reported.
+const outlineOf = g => {
+  const parts = g?.rings || g?.paths || (g?.x != null ? [[[g.x, g.y]]] : null);
+  return parts ? hashStr(JSON.stringify(parts.map(r => r.map(([x, y]) => [Math.round(x * 100), Math.round(y * 100)])))) : null;
+};
+
 // ---------- snapshot of every entry's attributes ----------
 async function fetchSnapshot(ds, onProgress) {
   const ids = (await getJSON(q(ds, { where: "1=1", returnIdsOnly: true }))).objectIds.sort((a, b) => a - b);
@@ -98,11 +130,12 @@ async function fetchSnapshot(ds, onProgress) {
   const worker = async () => {
     while (chunks.length) {
       const [a, b] = chunks.shift();
-      const j = await getJSON(q(ds, { where: `OBJECTID BETWEEN ${a} AND ${b}`, outFields: "*", returnGeometry: false }));
+      const j = await getJSON(q(ds, { where: `OBJECTID BETWEEN ${a} AND ${b}`, outFields: "*", returnGeometry: !!ds.geometry }));
       if (j.exceededTransferLimit) throw new Error("server returned a partial page; try again");
       for (const f of j.features) {
-        fields ??= Object.keys(f.attributes);
-        rows[f.attributes.OBJECTID] = fields.map(k => f.attributes[k]);
+        fields ??= [...Object.keys(f.attributes), ...(ds.geometry ? [OUTLINE] : [])];
+        const attrs = ds.geometry ? { ...f.attributes, [OUTLINE]: outlineOf(f.geometry) } : f.attributes;
+        rows[f.attributes.OBJECTID] = fields.map(k => attrs[k]);
       }
       onProgress(++done / total);
     }
@@ -131,8 +164,9 @@ function compare(ds, base, cur) {
 }
 
 // ---------- labels and value formatting ----------
-const labelOf = (ds, f) => ds.labels[f] || ds.fieldInfo[f]?.alias || f;
-function show(ds, f, v) {
+const labelOf = (ds, f) => f === OUTLINE ? "Boundary (shape on the map)" : ds.labels[f] || ds.fieldInfo[f]?.alias || f;
+function show(ds, f, v, side) {
+  if (f === OUTLINE) return blank(v) ? "(no shape)" : side === "before" ? "previous outline" : "outline redrawn";
   if (blank(v)) return "(blank)";
   const info = ds.fieldInfo[f] || {};
   if (info.domain?.[v] != null) return info.domain[v];
@@ -167,15 +201,7 @@ async function saveBaseline(key, snap) {
 function fingerprint(ds, snap) {
   const keep = snap.fields.map((f, i) => (ds.ignore || []).includes(f) ? -1 : i).filter(i => i >= 0);
   const norm = v => blank(v) ? null : typeof v === "number" ? Number(v.toPrecision(9)) : v;
-  const s = JSON.stringify([keep.map(i => snap.fields[i]), Object.entries(snap.rows).map(([id, r]) => [id, ...keep.map(i => norm(r[i]))])]);
-  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (h2 >>> 0).toString(16) + (h1 >>> 0).toString(16);
+  return hashStr(JSON.stringify([keep.map(i => snap.fields[i]), Object.entries(snap.rows).map(([id, r]) => [id, ...keep.map(i => norm(r[i]))])]));
 }
 async function trackChange(ds, cur) {
   const key = "lastchange-" + ds.key, fp = fingerprint(ds, cur);
@@ -216,7 +242,7 @@ const dateCol = ds => ds.editDate ? "Edited on" : ds.detectChanges ? "Detected o
 
 const editNote = ds => ds.lastEdit ? ` · City's last edit: ${esc(when(ds.lastEdit))}${ds.lastEditId != null ? ` · OBJECTID ${cite(ds, ds.lastEditId)}` : ""}`
   : ds.detectChanges ? ` · Last change detected: ${ds.lastDetected?.time ? esc(when(ds.lastDetected.time)) + describeChange(ds, ds.lastDetected) : "none yet"}
-      <span class="muted">(the City doesn't publish an edit date for buildings)</span>` : "";
+      <span class="muted">(the City doesn't publish an edit date for ${esc(ds.noun)})</span>` : "";
 
 // ---------- render ----------
 function changeRows(ds, diff, base, cur) {
@@ -227,7 +253,7 @@ function changeRows(ds, diff, base, cur) {
   for (const id of diff.added) rows.push({ id, kind: "Added", field: "", before: "", after: summaryOf(ds, cur, id), html: true, on: on(changeKey("Added", id), id) });
   for (const id of diff.removed) rows.push({ id, kind: "Removed", field: "", before: summaryOf(ds, base, id), after: "", html: true, on: ds.detectChanges ? seenOn(changeKey("Removed", id)) : null });
   for (const e of diff.edited) for (const c of e.changes)
-    rows.push({ id: e.id, kind: "Edited", field: labelOf(ds, c.field), before: show(ds, c.field, c.before), after: show(ds, c.field, c.after), on: on(changeKey("Edited", e.id, c.field, c.after), e.id) });
+    rows.push({ id: e.id, kind: "Edited", field: labelOf(ds, c.field), before: show(ds, c.field, c.before, "before"), after: show(ds, c.field, c.after, "after"), on: on(changeKey("Edited", e.id, c.field, c.after), e.id) });
   return rows.sort((a, b) => (b.on ?? 0) - (a.on ?? 0) || b.id - a.id);
 }
 
