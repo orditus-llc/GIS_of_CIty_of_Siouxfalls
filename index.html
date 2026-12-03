@@ -191,6 +191,8 @@
         </label>
         <input type="range" id="minHeight" min="0" max="170" step="5" value="0">
         <label class="toggle-row" style="margin-top:8px"><input type="checkbox" id="shadows"> Sun shadows</label>
+        <label class="toggle-row" style="margin-top:4px"><input type="checkbox" id="districts"> Council districts</label>
+        <div class="hint" id="districtsHint" hidden></div>
       </div>
 
       <div id="count"></div>
@@ -638,6 +640,145 @@
       applyTreeFilter();
 
       console.log(features.length, "trees loaded");
+    }
+
+    // ===== COUNCIL DISTRICTS =====
+    // The 5 City Council districts, live from the City's Council Districts layer,
+    // with each district's representative plus the 3 at-large members.
+    // Off when the page opens; downloaded the first time the checkbox is ticked.
+    const DISTRICTS_URL = "https://gis.siouxfalls.gov/arcgis/rest/services/Data/Community/MapServer/5";
+    // The City's data has no web page for the at-large members, so they link to the council members page
+    const AT_LARGE_URL = "https://www.siouxfalls.gov/government/council/council-members";
+    const DISTRICT_COLORS = {
+      Central: "#e6a23c", Northeast: "#5b8def", Northwest: "#b06ad9",
+      Southeast: "#3fb68b", Southwest: "#e5606f",
+    };
+    const districtSource = new Cesium.CustomDataSource("Council districts");
+    districtSource.show = false;
+    viewer.dataSources.add(districtSource);
+    let districtsPromise = null;
+
+    // A spot for the name label that's always inside the district: across the
+    // middle of the outline, the midpoint of the widest stretch that's inside it.
+    function labelSpot(ring) {
+      const lats = ring.map(p => p[1]);
+      const lat = (Math.min(...lats) + Math.max(...lats)) / 2;
+      const xs = [];
+      for (let i = 0; i < ring.length - 1; i++) {
+        const [x1, y1] = ring[i], [x2, y2] = ring[i + 1];
+        if ((y1 > lat) !== (y2 > lat)) xs.push(x1 + (lat - y1) / (y2 - y1) * (x2 - x1));
+      }
+      xs.sort((a, b) => a - b);
+      let best = [ring[0][0], 0];
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        if (xs[i + 1] - xs[i] > best[1]) best = [(xs[i] + xs[i + 1]) / 2, xs[i + 1] - xs[i]];
+      }
+      return [best[0], lat];
+    }
+
+    // One council member: photo, name and a website link
+    function memberHtml(name, photo, url, role) {
+      const img = photo
+        ? `<img src="${esc(photo)}" alt="" width="64" height="64" ` +
+          `style="width:64px;height:64px;border-radius:50%;object-fit:cover;flex:none;background:#444">`
+        : "";
+      const link = url
+        ? `<a href="${esc(url)}" target="_blank" rel="noopener">Website ↗</a>` : "";
+      return `<div style="display:flex;align-items:center;gap:10px;margin:6px 4px">${img}<div>` +
+        `<div style="font-weight:600">${esc(name)}</div>` +
+        `<div style="font-size:11px;color:#aaa">${role}</div>${link}</div></div>`;
+    }
+
+    function districtPopupHtml(p) {
+      const atLarge = [2, 3, 4]
+        .filter(n => p["repname" + n])
+        .map(n => memberHtml(String(p["repname" + n]).replace(/\s*\(At-Large\)\s*$/i, ""),
+                             p["repimageurl" + n], AT_LARGE_URL, "At-large council member"))
+        .join("");
+      return `<div style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#aaa;margin:6px 4px 0">District representative</div>` +
+        (p.repname1 ? memberHtml(p.repname1, p.repimageurl1, p.districturl1, p.name + " council member")
+                    : `<p style="margin:6px 4px">No representative listed.</p>`) +
+        (atLarge ? `<div style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#aaa;margin:12px 4px 0">At-large members (represent the whole city)</div>` + atLarge : "") +
+        `<p style="font-size:11px;color:#aaa;margin:10px 4px">Source: City of Sioux Falls (Council Districts)</p>`;
+    }
+
+    async function loadDistricts() {
+      const result = await query(DISTRICTS_URL, {
+        where: "1=1", outFields: "*", outSR: 4326, f: "geojson",
+        maxAllowableOffset: 0.0001,   // simplify outlines to ~10 m: lighter, looks the same at city scale
+      });
+      if (result.error) throw new Error(result.error.message);
+
+      for (const f of result.features) {
+        const p = f.properties;
+        const color = Cesium.Color.fromCssColorString(DISTRICT_COLORS[p.districtid] || "#888888");
+        const description = districtPopupHtml(p);
+        const polygons = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.coordinates;
+        const toPositions = ring => Cesium.Cartesian3.fromDegreesArray(ring.flat());
+
+        for (const [outer, ...holes] of polygons) {
+          // See-through fill, draped on the ground
+          districtSource.entities.add({
+            name: p.name, description,
+            polygon: {
+              hierarchy: new Cesium.PolygonHierarchy(
+                toPositions(outer), holes.map(h => new Cesium.PolygonHierarchy(toPositions(h)))),
+              material: color.withAlpha(0.22),
+              classificationType: Cesium.ClassificationType.TERRAIN,
+            },
+          });
+          // Solid border (outer edge and any holes)
+          for (const ring of [outer, ...holes]) {
+            districtSource.entities.add({
+              name: p.name, description,
+              polyline: { positions: toPositions(ring), width: 3, material: color, clampToGround: true },
+            });
+          }
+        }
+
+        // District name in the middle of its largest piece
+        const largest = polygons.reduce((a, b) => (b[0].length > a[0].length ? b : a))[0];
+        const [lon, lat] = labelSpot(largest);
+        districtSource.entities.add({
+          name: p.name, description,
+          position: Cesium.Cartesian3.fromDegrees(lon, lat),
+          label: {
+            text: p.name, font: "600 15px sans-serif",
+            fillColor: Cesium.Color.WHITE, outlineColor: Cesium.Color.BLACK, outlineWidth: 3,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,   // never hidden behind hills
+          },
+        });
+      }
+      console.log(result.features.length, "council districts loaded");
+    }
+
+    // Show or hide the districts (downloads them the first time)
+    async function setDistrictsVisible(on) {
+      const hint = el("districtsHint");
+      districtSource.show = on;
+      if (!on) {
+        hint.hidden = true;
+        if (districtSource.entities.contains(viewer.selectedEntity)) viewer.selectedEntity = undefined;
+        return;
+      }
+      if (!districtsPromise) {
+        hint.hidden = false;
+        hint.textContent = "Loading council districts…";
+        districtsPromise = loadDistricts();
+      }
+      try {
+        await districtsPromise;
+        hint.textContent = "Click a district to see its council members.";
+        hint.hidden = !districtSource.show;
+      } catch (err) {
+        console.error("Could not load council districts:", err);
+        hint.textContent = "Could not load council districts: " + err.message;
+        hint.hidden = false;
+        districtsPromise = null;   // let the next tick try again
+        districtSource.entities.removeAll();
+      }
     }
 
     // ===== COLOR MODES, LEGEND AND FILTERS =====
@@ -1199,6 +1340,7 @@
       viewer.shadows = e.target.checked;
       viewer.terrainShadows = e.target.checked ? Cesium.ShadowMode.RECEIVE_ONLY : Cesium.ShadowMode.DISABLED;
     });
+    el("districts").addEventListener("change", e => setDistrictsVisible(e.target.checked));
 
     el("count").textContent = "Loading buildings…";
     loadBuildings().catch(err => {
