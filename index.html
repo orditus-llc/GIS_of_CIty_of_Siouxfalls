@@ -241,7 +241,11 @@
 
     // The 3D globe: OpenStreetMap streets, draped over Cesium's world terrain
     // when there's a token (a flat globe without one).
-    const terrain = hasToken ? Cesium.Terrain.fromWorldTerrain() : undefined;
+    // requestVertexNormals: also fetch each terrain tile's slope directions,
+    // so the sun can shade hillsides (see "Terrain shading" below).
+    const terrain = hasToken
+      ? Cesium.Terrain.fromWorldTerrain({ requestVertexNormals: true })
+      : undefined;
     const viewer = new Cesium.Viewer("cesiumContainer", {
       terrain,
       baseLayer: new Cesium.ImageryLayer(
@@ -276,6 +280,12 @@
     // timeline at the bottom to move the sun; turn on "Sun shadows" to cast them).
     viewer.clock.currentTime = Cesium.JulianDate.fromIso8601("2026-09-15T21:00:00Z");  // 4 pm CDT
     viewer.clock.shouldAnimate = false;
+
+    // Terrain shading: slopes facing the sun get brighter and slopes facing away
+    // get darker, so the river valley and bluffs show up instead of looking
+    // flat. It only shades the ground and doesn't change any heights. Costs
+    // almost nothing: the graphics card does it while drawing.
+    viewer.scene.globe.enableLighting = true;
 
     // Anti-aliasing: smooths jagged building edges
     viewer.scene.postProcessStages.fxaa.enabled = true;
