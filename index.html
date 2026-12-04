@@ -213,6 +213,8 @@
           Some may be outdated or spelled more than one way (e.g. "DME", "Ellis and Eastern" /
           "Ellis &amp; Eastern (MSRR)"). The City of Sioux Falls is the authority for any corrections.
         </div>
+        <label class="toggle-row" style="margin-top:4px"><input type="checkbox" id="bridges"> Bridges (3D)</label>
+        <div class="hint" id="bridgesHint" hidden></div>
       </div>
 
       <div id="count"></div>
@@ -1122,6 +1124,215 @@
       await setRailsLayerVisible(on);
     }
 
+    // ===== BRIDGES (3D) =====
+    // The City's road bridges, built as simple 3D decks from its live Bridges layer.
+    // The City records each bridge only as a point, so the shape is approximate:
+    //  - which bridges: not a culvert, pedestrian/trail or railroad bridge, has a span
+    //    length, and sits on a City street (the same rules used to review the data)
+    //  - direction and width: from the City street the bridge carries (Streets layer)
+    //  - length: the City's span length; piers: one fewer than the number of spans
+    //  - height: the ground at both ends (Cesium World Terrain), deck straight between them
+    // Kept low-key so it never covers other layers: see-through, no shadows, and the
+    // lines and icons of the other layers still show through. Off when the page opens.
+    // Nothing in the City's data is changed: duplicates are only skipped on the map.
+    const BRIDGES_URL = "https://gis.siouxfalls.gov/arcgis/rest/services/Data/Transportation/MapServer/24";
+    const STREETS_URL = "https://gis.siouxfalls.gov/arcgis/rest/services/Data/Transportation/MapServer/6";
+    const SKIP_DUPLICATE_BRIDGES = true;   // false: draw every record, duplicates included
+    const BRIDGE_ALPHA = 0.55;             // 0 = invisible, 1 = solid
+    const BRIDGE_DECK_M = 1.2;             // deck thickness, meters
+    const BRIDGE_COLORS = {
+      deck: Cesium.Color.fromCssColorString("#cfc9bd"),
+      rail: Cesium.Color.fromCssColorString("#8c867b"),
+      pier: Cesium.Color.fromCssColorString("#aaa497"),
+    };
+    const bridgeSource = new Cesium.CustomDataSource("Bridges");
+    bridgeSource.show = false;
+    viewer.dataSources.add(bridgeSource);
+
+    // City span text -> total length in feet:
+    // "231'" -> 231, "213'-3\"" -> 213 (feet and inches), "145'-220'-220'-220'" -> 805 (spans added up),
+    // "407'(5 Span)" -> 407, "650" -> 650
+    function bridgeLengthFt(text) {
+      if (text == null) return null;
+      const s = String(text);
+      const feet = [...s.matchAll(/(\d+(?:\.\d+)?)\s*'/g)].map(m => parseFloat(m[1]));
+      if (feet.length > 1) return feet.reduce((a, b) => a + b, 0);
+      if (feet.length === 1) return feet[0];
+      const n = parseFloat(s);
+      return n > 0 ? n : null;
+    }
+    function bridgeSpanCount(p) {
+      const m = String(p.SpanLength || "").match(/\((\d+)\s*span/i);
+      if (m) return +m[1];
+      if (p.NumberofSpans > 0) return p.NumberofSpans;
+      // "Three Span Concrete ... Arch" -> 3
+      const words = { single: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8 };
+      const w = String(p.BridgeType || "").toLowerCase().match(/\b(single|one|two|three|four|five|six|seven|eight)[\s-]+span/);
+      if (w) return words[w[1]];
+      const feet = String(p.SpanLength || "").match(/\d\s*'/g);
+      return feet && feet.length > 1 ? feet.length : 1;
+    }
+    // Road bridge? (not a culvert, pedestrian/trail, underpass or railroad bridge)
+    function isRoadBridge(p) {
+      const type = `${p.BridgeType || ""} ${p.BridgeDesign || ""}`.toLowerCase();
+      const all = `${p.Name || ""} ${type} ${p.OriginalUse || ""}`.toLowerCase();
+      if (/culvert|rcbc|cip box/.test(all) || type.trim() === "box culvert") return false;
+      if (/railroad/.test(String(p.OriginalUse || "").toLowerCase())) return false;
+      if (/underpass|tunnel/.test(all)) return false;
+      if (/pedestrian|foot|bike|trail|greenway|boardwalk|arboretum/.test(all) && !/vehicle/.test(all)) return false;
+      return true;
+    }
+
+    function bridgePopupHtml(p, lengthFt, spans, streetName) {
+      const has = v => v != null && String(v).trim() !== "";
+      const rows = [
+        ["Carries", streetName ? titleCase(streetName) : null],
+        ["Structure", p.BridgeType || p.BridgeDesign],
+        ["Crosses", p.FeatureCrossed || (String(p.Name).match(/\(Crossing (?:the |a )?([^)]+)\)/i) || [])[1]],
+        ["Length", `${Math.round(lengthFt).toLocaleString()} ft` + (has(p.SpanLength) ? ` (City: ${p.SpanLength})` : "")],
+        ["Spans", spans > 1 ? spans : null],
+        ["Year built", p.InstallYear],
+        ["Condition", p.Condition],
+        ["Sufficiency rating", has(p.SufficiencyRating) ? `${p.SufficiencyRating} / 100` : null],
+        ["Owner", p.OwnedBy],
+        ["Photo", has(p.Photo) ? `<a href="${esc(p.Photo)}" target="_blank" rel="noopener">View photo ↗</a>` : null],
+      ].filter(([, v]) => has(v));
+      return `<table class="cesium-infoBox-defaultTable"><tbody>` +
+        rows.map(([k, v]) => `<tr><th>${k}</th><td>${k === "Photo" ? v : esc(v)}</td></tr>`).join("") +
+        `</tbody></table>` +
+        `<p style="font-size:11px;color:#aaa;margin:8px 4px">3D shape is approximate: the City records each bridge as a point, ` +
+        `so its direction and width come from the street it carries and its height from the terrain.<br>` +
+        `City bridge no. ${esc(p.BridgeNumber || "—")} (record ${p.OBJECTID}) · Source: City of Sioux Falls (Bridges, Streets)</p>`;
+    }
+
+    async function loadBridges() {
+      const all = await query(BRIDGES_URL, { where: "1=1", outFields: "*", outSR: 4326, f: "json" });
+      if (all.error) throw new Error(all.error.message);
+
+      // Road bridges with a length, duplicates skipped (same asset ID or same name)
+      const seen = new Set();
+      const picked = [];
+      for (const f of all.features) {
+        const p = f.attributes;
+        const lengthFt = bridgeLengthFt(p.SpanLength);
+        if (!f.geometry || !lengthFt || !isRoadBridge(p)) continue;
+        const key = p.AssetID || p.Name;
+        if (SKIP_DUPLICATE_BRIDGES && (seen.has(key) || seen.has(p.Name))) continue;
+        seen.add(key); seen.add(p.Name);
+        picked.push({ p, lengthFt, lon: f.geometry.x, lat: f.geometry.y });
+      }
+
+      // The City streets within 25 m of each bridge. One small request per bridge,
+      // 6 at a time: asking for all bridges in one request comes back incomplete
+      // on this server (it reports 31 street pieces but returns 18).
+      const streetsNear = b => query(STREETS_URL, {
+        where: "1=1", outFields: "STREETNAME,SURFWID", outSR: 4326, f: "json",
+        geometry: JSON.stringify({ x: b.lon, y: b.lat, spatialReference: { wkid: 4326 } }),
+        geometryType: "esriGeometryPoint", inSR: 4326, spatialRel: "esriSpatialRelIntersects",
+        distance: 25, units: "esriSRUnit_Meter",
+      }).then(r => (b.streets = r.features || []), () => (b.streets = []));
+      for (let i = 0; i < picked.length; i += 6) await Promise.all(picked.slice(i, i + 6).map(streetsNear));
+
+      // Work in meters around each bridge point (fine over a few hundred meters)
+      const M_PER_DEG_LAT = 110540;
+      const built = [];
+      for (const b of picked) {
+        const mx = 111320 * Math.cos(b.lat * Math.PI / 180);
+        const toM = ([lon, lat]) => [(lon - b.lon) * mx, (lat - b.lat) * M_PER_DEG_LAT];
+        const nameWords = String(b.p.Name).toUpperCase();
+        // Nearest street piece, preferring the street the bridge's name mentions
+        let best = null;
+        for (const s of b.streets) {
+          const sn = String(s.attributes.STREETNAME || "");
+          const core = sn.replace(/^[NSEW]\s+/, "").replace(/\s+(ST|AVE|RD|DR|PKWY|BLVD|N)$/g, "").trim();
+          const named = core && nameWords.includes(core) ? 15 : 0;
+          for (const path of s.geometry.paths) {
+            for (let i = 0; i + 1 < path.length; i++) {
+              const [x1, y1] = toM(path[i]), [x2, y2] = toM(path[i + 1]);
+              const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
+              if (!len2) continue;
+              const t = Math.max(0, Math.min(1, -(x1 * dx + y1 * dy) / len2));
+              const d = Math.hypot(x1 + t * dx, y1 + t * dy);
+              if (d <= 25 && (!best || d - named < best.score)) {
+                best = { score: d - named, ux: dx / Math.sqrt(len2), uy: dy / Math.sqrt(len2), street: s.attributes };
+              }
+            }
+          }
+        }
+        if (!best) continue;   // no City street under it: skip rather than guess a direction
+
+        const L = b.lengthFt * FT_TO_M;
+        const W = Math.min(Math.max((best.street.SURFWID || 40) * FT_TO_M + 2.5, 7), 35);   // road + railings
+        const at = (along, across = 0) => Cesium.Cartographic.fromDegrees(
+          b.lon + (best.ux * along - best.uy * across) / mx,
+          b.lat + (best.uy * along + best.ux * across) / M_PER_DEG_LAT);
+        const spans = bridgeSpanCount(b.p);
+        built.push({
+          ...b, best, L, W, spans, at,
+          ends: [at(-L / 2), at(-L / 2 - 12), at(L / 2), at(L / 2 + 12)],   // each end + 12 m beyond it
+          piers: Array.from({ length: Math.max(spans - 1, 0) }, (_, k) => at(-L / 2 + L * (k + 1) / spans)),
+        });
+      }
+
+      // Ground heights for every end and pier, in one go (0 without terrain)
+      const spots = built.flatMap(b => [...b.ends, ...b.piers]);
+      const provider = await terrainProvider();
+      if (provider) {
+        try { await Cesium.sampleTerrainMostDetailed(provider, spots); }
+        catch (err) { console.warn("Bridge terrain sampling failed, using height 0", err); }
+      }
+
+      const boxAt = (carto, height, heading, pitch, dims, color, name, description) => {
+        const position = Cesium.Cartesian3.fromRadians(carto.longitude, carto.latitude, height);
+        return bridgeSource.entities.add({
+          name, description, position,
+          orientation: Cesium.Transforms.headingPitchRollQuaternion(
+            position, new Cesium.HeadingPitchRoll(heading, pitch, 0)),
+          box: { dimensions: dims, material: color.withAlpha(BRIDGE_ALPHA), shadows: Cesium.ShadowMode.DISABLED },
+        });
+      };
+
+      for (const b of built) {
+        const h = c => c.height || 0;
+        // Road level at each end: the higher of the end and the ground just beyond it,
+        // so the deck doesn't dip toward the river where the terrain is coarse
+        const hA = Math.max(h(b.ends[0]), h(b.ends[1]));
+        const hB = Math.max(h(b.ends[2]), h(b.ends[3]));
+        const heading = -Math.atan2(b.best.uy, b.best.ux);   // box length runs along the street
+        const pitch = Math.atan2(hB - hA, b.L);
+        const len3d = Math.hypot(b.L, hB - hA);
+        const name = b.p.Name.replace(/\s*\(Crossing[^)]*\)\s*$/i, "");
+        const description = bridgePopupHtml(b.p, b.lengthFt, b.spans, b.best.street.STREETNAME);
+        const mid = (hA + hB) / 2;
+
+        // Deck
+        boxAt(b.at(0), mid - BRIDGE_DECK_M / 2, heading, pitch,
+              new Cesium.Cartesian3(len3d, b.W, BRIDGE_DECK_M), BRIDGE_COLORS.deck, name, description);
+        // Railings along both edges
+        for (const side of [-1, 1]) {
+          boxAt(b.at(0, side * (b.W / 2 - 0.2)), mid + 0.55, heading, pitch,
+                new Cesium.Cartesian3(len3d, 0.3, 1.1), BRIDGE_COLORS.rail, name, description);
+        }
+        // Piers from the ground up to the underside of the deck
+        b.piers.forEach((c, k) => {
+          const t = (k + 1) / b.spans;
+          const top = hA + (hB - hA) * t - BRIDGE_DECK_M;
+          const tall = top - h(c);
+          if (tall < 1) return;   // deck sits on the ground here
+          boxAt(c, h(c) + tall / 2, heading, 0,
+                new Cesium.Cartesian3(1.5, b.W * 0.7, tall), BRIDGE_COLORS.pier, name, description);
+        });
+      }
+      console.log(built.length, "bridges built in 3D", `(${picked.length - built.length} skipped: no street found)`);
+      if (!built.length) throw new Error("no bridges could be placed");
+    }
+
+    const setBridgesVisible = lazyLayer({
+      source: bridgeSource, load: loadBridges, hintId: "bridgesHint",
+      label: "bridges",
+      readyText: "Road bridges from the City's data, shown in 3D (shapes are approximate). Click one for details.",
+    });
+
     // ===== COLOR MODES, LEGEND AND FILTERS =====
 
     // OWNEDBY codes -> readable labels (from the layer's field definitions)
@@ -1697,6 +1908,7 @@
     el("neighborhoods").addEventListener("change", e => setNeighborhoodsVisible(e.target.checked));
     el("busRoutes").addEventListener("change", e => setBusRoutesVisible(e.target.checked));
     el("rails").addEventListener("change", e => setRailsVisible(e.target.checked));
+    el("bridges").addEventListener("change", e => setBridgesVisible(e.target.checked));
 
     el("count").textContent = "Loading buildings…";
     loadBuildings().catch(err => {
