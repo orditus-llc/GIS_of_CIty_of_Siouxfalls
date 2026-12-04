@@ -88,6 +88,8 @@
     .legend-row.off .lbl { text-decoration: line-through; }
     .legend-row.selected { background: var(--accent-soft); border-left-color: var(--accent); font-weight: 600; }
     .legend-row.dim { opacity: 0.5; }
+    /* Bus route key: a short line in the route's color instead of a square */
+    .legend-row .swatch.line { height: 4px; border: 0; border-radius: 2px; width: 18px; }
     .legend-reset {
       margin-top: 6px; cursor: pointer; background: var(--field-bg); color: var(--panel-text);
       border: 1px solid var(--panel-line); border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px;
@@ -193,6 +195,11 @@
         <label class="toggle-row" style="margin-top:8px"><input type="checkbox" id="shadows"> Sun shadows</label>
         <label class="toggle-row" style="margin-top:4px"><input type="checkbox" id="districts"> Council districts</label>
         <div class="hint" id="districtsHint" hidden></div>
+        <label class="toggle-row" style="margin-top:4px"><input type="checkbox" id="neighborhoods"> Neighborhood associations</label>
+        <div class="hint" id="neighborhoodsHint" hidden></div>
+        <label class="toggle-row" style="margin-top:4px"><input type="checkbox" id="busRoutes"> Bus routes</label>
+        <div class="hint" id="busRoutesHint" hidden></div>
+        <div id="busLegend" hidden></div>
       </div>
 
       <div id="count"></div>
@@ -656,7 +663,6 @@
     const districtSource = new Cesium.CustomDataSource("Council districts");
     districtSource.show = false;
     viewer.dataSources.add(districtSource);
-    let districtsPromise = null;
 
     // A spot for the name label that's always inside the district: across the
     // middle of the outline, the midpoint of the widest stretch that's inside it.
@@ -754,31 +760,270 @@
       console.log(result.features.length, "council districts loaded");
     }
 
-    // Show or hide the districts (downloads them the first time)
-    async function setDistrictsVisible(on) {
-      const hint = el("districtsHint");
-      districtSource.show = on;
-      if (!on) {
-        hint.hidden = true;
-        if (districtSource.entities.contains(viewer.selectedEntity)) viewer.selectedEntity = undefined;
-        return;
+    // A checkbox-controlled map layer that downloads its data the first time it's
+    // switched on. Returns the function to call with true (show) / false (hide).
+    function lazyLayer({ source, load, hintId, label, readyText }) {
+      let loading = null;
+      return async function setVisible(on) {
+        const hint = el(hintId);
+        source.show = on;
+        if (!on) {
+          hint.hidden = true;
+          if (source.entities.contains(viewer.selectedEntity)) viewer.selectedEntity = undefined;
+          return;
+        }
+        if (!loading) {
+          hint.hidden = false;
+          hint.textContent = `Loading ${label}…`;
+          loading = load();
+        }
+        try {
+          await loading;
+          hint.textContent = readyText;
+          hint.hidden = !source.show;
+        } catch (err) {
+          console.error(`Could not load ${label}:`, err);
+          hint.textContent = `Could not load ${label}: ` + err.message;
+          hint.hidden = false;
+          loading = null;   // let the next tick try again
+          source.entities.removeAll();
+        }
+      };
+    }
+
+    const setDistrictsVisible = lazyLayer({
+      source: districtSource, load: loadDistricts, hintId: "districtsHint",
+      label: "council districts", readyText: "Click a district to see its council members.",
+    });
+
+    // ===== NEIGHBORHOOD ASSOCIATIONS =====
+    // The City's 24 registered neighborhood associations, live from the City's
+    // Neighborhood Associations layer. All one color (too many areas for colors
+    // to mean anything), with a thinner dashed border so they stand apart from
+    // the council districts when both are on. Off when the page opens.
+    const NEIGHBORHOODS_URL = "https://gis.siouxfalls.gov/arcgis/rest/services/Data/Community/MapServer/32";
+    const NEIGHBORHOOD_COLOR = Cesium.Color.fromCssColorString("#1fa39a");
+    // Notes for specific neighborhoods, by the City's Name field (shown in the popup)
+    const NEIGHBORHOOD_NOTES = {
+      "GRANITE VALLEY": `Contact this association through its ` +
+        `<a href="https://www.facebook.com/p/Granite-Valley-Neighborhood-61571410947959/" target="_blank" rel="noopener">Facebook page ↗</a>.`,
+    };
+    const neighborhoodSource = new Cesium.CustomDataSource("Neighborhood associations");
+    neighborhoodSource.show = false;
+    viewer.dataSources.add(neighborhoodSource);
+
+    // "PETTIGREW HEIGHTS" -> "Pettigrew Heights", "MCKENNAN PARK" -> "McKennan Park"
+    const titleCase = s => String(s).toLowerCase()
+      .replace(/(^|[\s\-/])([a-z])/g, (m, sep, c) => sep + c.toUpperCase())
+      .replace(/\bMc([a-z])/g, (m, c) => "Mc" + c.toUpperCase());
+
+    function neighborhoodPopupHtml(p) {
+      const has = v => v != null && String(v).trim() !== "";
+      const notProvided = `<span style="color:#aaa;font-style:italic">Not provided</span>`;
+      // Emails can be a comma-separated list: make each one a mail link
+      const email = has(p.Email)
+        ? String(p.Email).split(/[,;]\s*/).filter(Boolean)
+            .map(m => `<a href="mailto:${esc(m.trim())}">${esc(m.trim())}</a>`).join("<br>")
+        : notProvided;
+      const note = NEIGHBORHOOD_NOTES[String(p.Name).toUpperCase()];
+      return `<table class="cesium-infoBox-defaultTable"><tbody>` +
+        `<tr><th>Neighborhood Association</th><td>${esc(p.AssocName)}</td></tr>` +
+        `<tr><th>Contact</th><td>${has(p.Contact) ? esc(p.Contact) : notProvided}</td></tr>` +
+        `<tr><th>Email</th><td>${email}</td></tr>` +
+        [["North", p.North], ["South", p.South], ["East", p.East], ["West", p.West]]
+          .filter(([, v]) => has(v))
+          .map(([k, v]) => `<tr><th>${k} boundary</th><td>${esc(v)}</td></tr>`).join("") +
+        `</tbody></table>` +
+        (note ? `<p style="margin:8px 4px;padding:6px 8px;border-left:3px solid #1fa39a;` +
+                `background:rgba(31,163,154,0.15)"><b>Note:</b> ${note}</p>` : "") +
+        `<p style="font-size:11px;color:#aaa;margin:8px 4px">Source: City of Sioux Falls (Neighborhood Associations)</p>`;
+    }
+
+    async function loadNeighborhoods() {
+      const result = await query(NEIGHBORHOODS_URL, {
+        where: "1=1", outFields: "*", outSR: 4326, f: "geojson",
+        maxAllowableOffset: 0.0001,   // simplify outlines to ~10 m
+      });
+      if (result.error) throw new Error(result.error.message);
+
+      const toPositions = ring => Cesium.Cartesian3.fromDegreesArray(ring.flat());
+      for (const f of result.features) {
+        const p = f.properties;
+        const name = titleCase(p.Name);
+        const description = neighborhoodPopupHtml(p);
+        const polygons = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.coordinates;
+
+        for (const [outer, ...holes] of polygons) {
+          neighborhoodSource.entities.add({
+            name, description,
+            polygon: {
+              hierarchy: new Cesium.PolygonHierarchy(
+                toPositions(outer), holes.map(h => new Cesium.PolygonHierarchy(toPositions(h)))),
+              material: NEIGHBORHOOD_COLOR.withAlpha(0.18),
+              classificationType: Cesium.ClassificationType.TERRAIN,
+            },
+          });
+          for (const ring of [outer, ...holes]) {
+            neighborhoodSource.entities.add({
+              name, description,
+              polyline: {
+                positions: toPositions(ring), width: 2, clampToGround: true,
+                material: new Cesium.PolylineDashMaterialProperty({ color: NEIGHBORHOOD_COLOR, dashLength: 12 }),
+              },
+            });
+          }
+        }
+
+        const largest = polygons.reduce((a, b) => (b[0].length > a[0].length ? b : a))[0];
+        const [lon, lat] = labelSpot(largest);
+        neighborhoodSource.entities.add({
+          name, description,
+          position: Cesium.Cartesian3.fromDegrees(lon, lat),
+          label: {
+            text: name, font: "600 13px sans-serif",
+            fillColor: Cesium.Color.WHITE, outlineColor: Cesium.Color.fromCssColorString("#0b3d3a"), outlineWidth: 3,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            // Hide the 24 names when zoomed far out, where they'd pile on top of each other
+            distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 30000),
+          },
+        });
       }
-      if (!districtsPromise) {
-        hint.hidden = false;
-        hint.textContent = "Loading council districts…";
-        districtsPromise = loadDistricts();
+      console.log(result.features.length, "neighborhood associations loaded");
+    }
+
+    const setNeighborhoodsVisible = lazyLayer({
+      source: neighborhoodSource, load: loadNeighborhoods, hintId: "neighborhoodsHint",
+      label: "neighborhood associations", readyText: "Click a neighborhood to see its contact.",
+    });
+
+    // ===== BUS ROUTES =====
+    // The 9 Sioux Area Metro routes, live from the City's Bus Routes layer, in
+    // their official colors. To stand out from the street map they get:
+    //  - a white edge around each line (like a printed transit map)
+    //  - a faded street map while the routes are on (orange roads stop competing)
+    //  - focus on click: clicking a route fades the others until you click elsewhere
+    // Each route can also be switched off in the key under the checkbox.
+    // Off when the page opens.
+    const BUS_ROUTES_URL = "https://gis.siouxfalls.gov/arcgis/rest/services/Data/Transportation/MapServer/2";
+    const BUS_LINE_WIDTH   = 5;     // pixels, white edge included: raise for bolder lines
+    const BUS_EDGE_WIDTH   = 1.5;   // pixels of white edge on each side
+    const BUS_FADED_ALPHA  = 0.2;   // how faint the other routes get while one is focused
+    const BASEMAP_FADE     = { saturation: 0.25, brightness: 1.08 };  // street map while routes are on
+    const busRouteSource = new Cesium.CustomDataSource("Bus routes");
+    busRouteSource.show = false;
+    viewer.dataSources.add(busRouteSource);
+    const busRoutes = [];   // { color, colorName, stops, css, entities, on } per route
+    let focusedRoute = null;
+
+    function busMaterial(color, faded) {
+      return new Cesium.PolylineOutlineMaterialProperty({
+        color: faded ? color.withAlpha(BUS_FADED_ALPHA) : color,
+        outlineColor: Cesium.Color.WHITE.withAlpha(faded ? BUS_FADED_ALPHA : 0.95),
+        outlineWidth: BUS_EDGE_WIDTH,
+      });
+    }
+
+    // Repaint every route: full color, or faded when another route is focused
+    function styleBusRoutes() {
+      for (const r of busRoutes) {
+        const faded = focusedRoute !== null && focusedRoute !== r;
+        if (r.faded === faded) continue;   // unchanged: skip rebuilding its lines
+        r.faded = faded;
+        r.entities.forEach(e => (e.polyline.material = busMaterial(r.color, faded)));
       }
-      try {
-        await districtsPromise;
-        hint.textContent = "Click a district to see its council members.";
-        hint.hidden = !districtSource.show;
-      } catch (err) {
-        console.error("Could not load council districts:", err);
-        hint.textContent = "Could not load council districts: " + err.message;
-        hint.hidden = false;
-        districtsPromise = null;   // let the next tick try again
-        districtSource.entities.removeAll();
+    }
+
+    // Clicking a route focuses it; clicking anything else (or empty map) un-focuses
+    viewer.selectedEntityChanged.addEventListener(entity => {
+      const route = busRoutes.find(r => r.entities.includes(entity)) || null;
+      if (route === focusedRoute) return;
+      focusedRoute = route;
+      styleBusRoutes();
+    });
+
+    // Fade the street map's colors while the bus routes are showing
+    function fadeBasemap(on) {
+      const base = viewer.imageryLayers.get(0);
+      if (!base) return;
+      base.saturation = on ? BASEMAP_FADE.saturation : 1;
+      base.brightness = on ? BASEMAP_FADE.brightness : 1;
+    }
+
+    // "Yellow  E 14th, E 26th,  and East Walmart" -> color word + the streets/places it serves
+    function splitRouteName(lineName) {
+      const clean = String(lineName || "Route").replace(/\s+/g, " ").trim();
+      const [colorName, ...rest] = clean.split(" ");
+      return { colorName, stops: rest.join(" ") };
+    }
+
+    function drawBusLegend() {
+      const box = el("busLegend");
+      box.innerHTML = "";
+      for (const r of busRoutes) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "legend-row" + (r.on ? "" : " off");
+        row.title = (r.on ? "Hide" : "Show") + " the " + r.colorName + " route";
+        row.innerHTML = `<span class="swatch line" style="background:${esc(r.css)}"></span>` +
+          `<span class="lbl"><b>${esc(r.colorName)}</b> <small style="color:var(--panel-muted)">${esc(r.stops)}</small></span>`;
+        row.addEventListener("click", () => {
+          r.on = !r.on;
+          r.entities.forEach(e => (e.show = r.on));
+          if (!r.on && r.entities.includes(viewer.selectedEntity)) viewer.selectedEntity = undefined;
+          drawBusLegend();
+        });
+        box.appendChild(row);
       }
+    }
+
+    async function loadBusRoutes() {
+      const result = await query(BUS_ROUTES_URL, {
+        where: "1=1", outFields: "line_name,line_color", outSR: 4326, f: "geojson",
+        maxAllowableOffset: 0.00005,   // simplify to ~5 m: lighter, same look on screen
+      });
+      if (result.error) throw new Error(result.error.message);
+
+      for (const f of result.features) {
+        const p = f.properties;
+        const { colorName, stops } = splitRouteName(p.line_name);
+        const css = p.line_color || "#888888";
+        const color = Cesium.Color.fromCssColorString(css);
+        const name = `${colorName} route`;
+        const description =
+          `<table class="cesium-infoBox-defaultTable"><tbody>` +
+          `<tr><th>Route</th><td><span style="display:inline-block;width:18px;height:4px;border-radius:2px;` +
+          `vertical-align:middle;margin-right:6px;background:${esc(css)}"></span>${esc(colorName)}</td></tr>` +
+          `<tr><th>Serves</th><td>${esc(stops)}</td></tr>` +
+          `</tbody></table>` +
+          `<p style="font-size:11px;color:#aaa;margin:8px 4px">Source: City of Sioux Falls (Bus Routes)</p>`;
+        const lines = f.geometry.type === "LineString" ? [f.geometry.coordinates] : f.geometry.coordinates;
+        const entities = lines.map(line => busRouteSource.entities.add({
+          name, description,
+          polyline: {
+            positions: Cesium.Cartesian3.fromDegreesArray(line.flat()),
+            width: BUS_LINE_WIDTH, clampToGround: true,
+            material: busMaterial(color, false),
+          },
+        }));
+        busRoutes.push({ color, colorName, stops, css, entities, on: true, faded: false });
+      }
+      busRoutes.sort((a, b) => a.colorName.localeCompare(b.colorName));
+      drawBusLegend();
+      console.log(result.features.length, "bus routes loaded");
+    }
+
+    const setBusRoutesLayerVisible = lazyLayer({
+      source: busRouteSource, load: loadBusRoutes, hintId: "busRoutesHint",
+      label: "bus routes",
+      readyText: "Click a route on the map to focus it and see its name. Click a route below to hide or show it.",
+    });
+    async function setBusRoutesVisible(on) {
+      fadeBasemap(on);
+      await setBusRoutesLayerVisible(on);
+      if (!busRouteSource.show) fadeBasemap(false);   // switched off, or failed to load
+      el("busLegend").hidden = !busRouteSource.show || !busRoutes.length;
     }
 
     // ===== COLOR MODES, LEGEND AND FILTERS =====
@@ -1341,6 +1586,8 @@
       viewer.terrainShadows = e.target.checked ? Cesium.ShadowMode.RECEIVE_ONLY : Cesium.ShadowMode.DISABLED;
     });
     el("districts").addEventListener("change", e => setDistrictsVisible(e.target.checked));
+    el("neighborhoods").addEventListener("change", e => setNeighborhoodsVisible(e.target.checked));
+    el("busRoutes").addEventListener("change", e => setBusRoutesVisible(e.target.checked));
 
     el("count").textContent = "Loading buildings…";
     loadBuildings().catch(err => {
