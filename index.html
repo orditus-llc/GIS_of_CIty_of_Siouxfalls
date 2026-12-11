@@ -34,6 +34,23 @@
       font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     }
     #streetBar[hidden] { display: none; }
+    /* Street view on phones / tablets: on-screen walk buttons (press and hold) */
+    #streetPad {
+      position: absolute; right: 16px; bottom: 110px; z-index: 20;
+      display: grid; grid-template-columns: repeat(3, 52px); grid-template-rows: repeat(3, 52px); gap: 6px;
+      touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    }
+    #streetPad[hidden] { display: none; }
+    #streetPad button {
+      border-radius: 12px; border: 1px solid var(--panel-line); padding: 0;
+      background: var(--panel-bg); color: var(--panel-text); font-size: 22px; line-height: 1;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); touch-action: none;
+    }
+    #streetPad button.held, #streetPad button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+    #streetPad .run { font-size: 12px; font-weight: 700; }
+    @media (max-width: 600px) {
+      #streetBar { bottom: 40px; font-size: 12px; gap: 8px; }
+    }
     #streetBar kbd {
       font: 11px/1 system-ui, sans-serif; padding: 2px 5px; border-radius: 4px;
       background: var(--field-bg); border: 1px solid var(--panel-line);
@@ -177,6 +194,11 @@
     #panel { top: calc(var(--bar-h, 24px) + 10px); }
     .cesium-viewer-toolbar { top: calc(var(--bar-h, 24px) + 5px); }
     .cesium-viewer-infoBoxContainer .cesium-infoBox { top: calc(var(--bar-h, 24px) + 50px); }
+    /* Phones: the panel spans the full width, so put the toolbar (street view, search, home…)
+       just below the panel's title bar instead of hidden behind it */
+    @media (max-width: 600px) {
+      .cesium-viewer-toolbar { top: calc(var(--bar-h, 24px) + 76px); }
+    }
   </style>
 </head>
 <body>
@@ -2102,7 +2124,8 @@
       mode: "off",                // "off" | "picking" | "flying" | "walking"
       saved: null,                // the view to go back to
       lon: 0, lat: 0, ground: 0, heading: 0, pitch: 0,
-      keys: new Set(), run: false, drag: null, last: 0, aerial: null,
+      keys: new Set(), run: false, runToggle: false, drag: null, last: 0, aerial: null,
+      touch: matchMedia("(pointer: coarse)").matches,   // phone / tablet: show the on-screen walk buttons
     };
 
     const streetBtn = document.createElement("button");
@@ -2118,11 +2141,53 @@
     streetBar.id = "streetBar";
     streetBar.hidden = true;
     viewer.container.appendChild(streetBar);
+    // On-screen walk buttons for phones and tablets: hold an arrow to walk, tap Run to go faster
+    const streetPad = document.createElement("div");
+    streetPad.id = "streetPad";
+    streetPad.hidden = true;
+    streetPad.innerHTML =
+      `<span></span><button type="button" data-dir="f" aria-label="Walk forward">▲</button><span></span>` +
+      `<button type="button" data-dir="l" aria-label="Step left">◀</button>` +
+      `<button type="button" class="run" aria-label="Run" aria-pressed="false">Run</button>` +
+      `<button type="button" data-dir="r" aria-label="Step right">▶</button>` +
+      `<span></span><button type="button" data-dir="b" aria-label="Walk back">▼</button><span></span>`;
+    viewer.container.appendChild(streetPad);
+    for (const btn of streetPad.querySelectorAll("[data-dir]")) {
+      const dir = btn.dataset.dir;
+      const release = () => { street.keys.delete(dir); btn.classList.remove("held"); };
+      btn.addEventListener("pointerdown", e => {
+        e.preventDefault();
+        if (street.mode !== "walking") return;
+        street.keys.add(dir);
+        btn.classList.add("held");
+        try { btn.setPointerCapture(e.pointerId); } catch (err) { /* still works without capture */ }
+      });
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointercancel", release);
+      btn.addEventListener("lostpointercapture", release);
+      btn.addEventListener("contextmenu", e => e.preventDefault());   // no long-press menu
+    }
+    const runBtn = streetPad.querySelector(".run");
+    runBtn.addEventListener("click", () => {
+      street.runToggle = !street.runToggle;
+      runBtn.classList.toggle("on", street.runToggle);
+      runBtn.setAttribute("aria-pressed", String(street.runToggle));
+    });
+    // A touch on the map also counts as a touch device (e.g. a tablet that reports a fine pointer)
+    canvas.addEventListener("pointerdown", e => {
+      if (e.pointerType !== "touch" || street.touch) return;
+      street.touch = true;
+      if (street.mode === "walking") { showStreetBar(walkHelp(), "Exit"); streetPad.hidden = false; }
+    });
+
     function showStreetBar(html, buttonText) {
       streetBar.innerHTML = `<span>${html}</span>` + (buttonText ? `<button type="button">${buttonText}</button>` : "");
       streetBar.querySelector("button")?.addEventListener("click", () => exitStreetView(true));
       streetBar.hidden = false;
     }
+    const walkHelp = () => street.touch
+      ? `<b>Street view</b> · Drag to look around · Hold the arrows to walk`
+      : WALK_HELP;
     const WALK_HELP = `<b>Street view</b> · Drag to look around · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or ` +
       `arrow keys to walk · <kbd>Shift</kbd> to go faster · <kbd>Esc</kbd> to exit`;
 
@@ -2137,7 +2202,7 @@
       street.mode = "picking";
       streetBtn.classList.add("active");
       canvas.style.cursor = "crosshair";
-      showStreetBar("Click a spot on the map to stand there.", "Cancel");
+      showStreetBar(`${street.touch ? "Tap" : "Click"} a spot on the map to stand there.`, "Cancel");
     }
 
     // Clicking the map while picking: find the ground there and glide down to it
@@ -2176,7 +2241,8 @@
         if (street.mode !== "flying") return;
         street.mode = "walking";
         street.last = performance.now();
-        showStreetBar(WALK_HELP, "Exit");
+        showStreetBar(walkHelp(), "Exit");
+        streetPad.hidden = !street.touch;
       };
       cam.flyTo({
         destination: Cesium.Cartesian3.fromRadians(street.lon, street.lat, street.ground + EYE_HEIGHT_M),
@@ -2198,6 +2264,9 @@
       setRoofIconsSeeThrough(true);
       streetBtn.classList.remove("active");
       streetBar.hidden = true;
+      streetPad.hidden = true;
+      street.runToggle = false;
+      streetPad.querySelectorAll("button").forEach(b => b.classList.remove("held", "on"));
       canvas.style.cursor = "";
       if (flyBack && !wasPicking && street.saved) {
         const restore = () => { if (street.mode === "off") controls.enableInputs = true; };
@@ -2250,7 +2319,7 @@
       const f = (street.keys.has("f") ? 1 : 0) - (street.keys.has("b") ? 1 : 0);
       const r = (street.keys.has("r") ? 1 : 0) - (street.keys.has("l") ? 1 : 0);
       if (f || r) {
-        const step = (street.run ? RUN_SPEED : WALK_SPEED) * dt / Math.hypot(f, r);
+        const step = (street.run || street.runToggle ? RUN_SPEED : WALK_SPEED) * dt / Math.hypot(f, r);
         const h = street.heading;   // clockwise from north
         const north = step * (f * Math.cos(h) - r * Math.sin(h));
         const east = step * (f * Math.sin(h) + r * Math.cos(h));
