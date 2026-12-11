@@ -22,6 +22,35 @@
       --accent-soft: rgba(79, 180, 119, 0.18);
       --field-bg: rgba(255, 255, 255, 0.06);
     }
+    /* Street view: toolbar button (active = picking a spot or walking) and the bottom banner */
+    .cesium-button.street-btn.active { background: var(--accent); border-color: var(--accent); }
+    .cesium-button.street-btn svg { width: 22px; height: 22px; margin: 4px; fill: currentColor; }
+    #streetBar {
+      position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%); z-index: 20;
+      display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 40px);
+      padding: 8px 10px 8px 14px; border-radius: 10px;
+      background: var(--panel-bg); color: var(--panel-text); border: 1px solid var(--panel-line);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    #streetBar[hidden] { display: none; }
+    #streetBar kbd {
+      font: 11px/1 system-ui, sans-serif; padding: 2px 5px; border-radius: 4px;
+      background: var(--field-bg); border: 1px solid var(--panel-line);
+    }
+    #streetBar button {
+      flex: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit; font-weight: 600;
+      background: var(--accent); color: #fff; border: 0;
+    }
+    #hoverTip {
+      position: fixed; top: 0; left: 0; z-index: 30; pointer-events: none;
+      max-width: 260px; padding: 6px 10px; border-radius: 8px;
+      background: var(--panel-bg); color: var(--panel-text);
+      border: 1px solid var(--panel-line); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+      font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    #hoverTip b { display: block; font-size: 13px; }
+    #hoverTip span { color: var(--panel-muted); }
     #panel {
       position: absolute; top: 10px; left: 10px; z-index: 10;
       width: 280px; box-sizing: border-box;
@@ -307,6 +336,7 @@
     // The Home button (top right) flies back to this starting view instead of the whole globe
     viewer.homeButton.viewModel.command.beforeExecute.addEventListener(e => {
       e.cancel = true;   // skip Cesium's default "zoom out to the world"
+      exitStreetView(false);   // leave street view first, if in it
       goToStart(1.5);    // smooth 1.5-second flight
     });
 
@@ -531,7 +561,9 @@
             },
           });
         });
-        buildings.push({ entity: e, props: p, parts, icons });
+        const building = { entity: e, props: p, parts, icons };
+        buildings.push(building);
+        for (const piece of [e, ...parts, ...icons]) buildingByEntity.set(piece, building);   // for hover
       });
       viewer.dataSources.add(ds);
       applyStyle();
@@ -1723,6 +1755,7 @@
     }
 
     const buildings = [];  // { entity, props } for every footprint
+    const buildingByEntity = new Map();   // any piece of a building (footprint, extra part, icon) -> its building
     const hidden = {};     // per mode: Set of legend keys the user switched off
     for (const name in MODES) hidden[name] = new Set();
 
@@ -1737,6 +1770,72 @@
     ];
     const filtersOn = new Set();  // keys of SHOW_FILTERS picked; when any are picked, only those buildings show
 
+    // ===== HOVER HIGHLIGHT =====
+    // A building lights up (warm tint + white edges) while the mouse is over it, with a
+    // small tooltip: its name and number of stories. Shows people the buildings can be clicked.
+    const HOVER_TINT = Cesium.Color.fromCssColorString("#ffd54a");   // mixed into the building's own color
+    const HOVER_MIX = 0.55;                                           // 0 = no change, 1 = all tint
+    const HOVER_OUTLINE = Cesium.Color.WHITE;
+    const BASE_OUTLINE = Cesium.Color.BLACK.withAlpha(0.45);          // same as the normal building edges
+    let hoveredBuilding = null;
+
+    // Give a building (and its extra parts) one color that switches while hovered. Changing
+    // a color in place is cheap for Cesium; swapping materials would rebuild the buildings.
+    function attachHoverStyle(b) {
+      const lit = new Cesium.Color();
+      b.material = new Cesium.ColorMaterialProperty(new Cesium.CallbackProperty(() =>
+        hoveredBuilding === b ? Cesium.Color.lerp(b.baseColor, HOVER_TINT, HOVER_MIX, lit) : b.baseColor, false));
+      const outline = new Cesium.CallbackProperty(() => (hoveredBuilding === b ? HOVER_OUTLINE : BASE_OUTLINE), false);
+      for (const piece of [b.entity, ...b.parts]) {
+        piece.polygon.material = b.material;
+        piece.polygon.outlineColor = outline;
+      }
+    }
+
+    const hoverTip = document.createElement("div");
+    hoverTip.id = "hoverTip";
+    hoverTip.hidden = true;
+    document.body.appendChild(hoverTip);
+
+    function setHovered(b, clientX, clientY) {
+      if (b !== hoveredBuilding) {
+        hoveredBuilding = b;
+        viewer.scene.canvas.style.cursor = b ? "pointer" : street.mode === "picking" ? "crosshair" : "";
+        if (b) {
+          const n = Number(b.props.NUMBERSTORIES);
+          const stories = n > 0 ? `${n} ${n === 1 ? "story" : "stories"}` : "Stories not recorded";
+          hoverTip.innerHTML = `<b>${esc(b.entity.name)}</b><span>${stories}</span>`;
+        }
+        hoverTip.hidden = !b;
+      }
+      if (b) {
+        // Beside the cursor, flipped to the other side near the window edges
+        const pad = 14, w = hoverTip.offsetWidth, h = hoverTip.offsetHeight;
+        const x = clientX + pad + w > window.innerWidth ? clientX - pad - w : clientX + pad;
+        const y = clientY + pad + h > window.innerHeight ? clientY - pad - h : clientY + pad;
+        hoverTip.style.transform = `translate(${x}px, ${y}px)`;
+      }
+    }
+
+    // Pick at most once per frame, and not while dragging the camera or on touch screens
+    let hoverMove = null;
+    const canvas = viewer.scene.canvas;
+    canvas.addEventListener("pointermove", ev => {
+      if (ev.pointerType === "touch" || ev.buttons) { hoverMove = null; setHovered(null); return; }
+      const first = !hoverMove;
+      hoverMove = ev;
+      if (first) requestAnimationFrame(() => {
+        const m = hoverMove;
+        hoverMove = null;
+        if (!m) return;
+        const rect = canvas.getBoundingClientRect();
+        const picked = viewer.scene.pick(new Cesium.Cartesian2(m.clientX - rect.left, m.clientY - rect.top));
+        const b = picked && picked.id instanceof Cesium.Entity ? buildingByEntity.get(picked.id) : null;
+        setHovered(b && b.entity.show ? b : null, m.clientX, m.clientY);
+      });
+    });
+    canvas.addEventListener("pointerleave", () => { hoverMove = null; setHovered(null); });
+
     // Recolor, filter and redraw the legend from the current panel settings
     function applyStyle() {
       const modeName = el("colorBy").value;
@@ -1748,11 +1847,13 @@
       const counts = {};
       const filterCounts = {};
       let shown = 0;
-      for (const { entity, props: p, parts, icons } of buildings) {
+      for (const b of buildings) {
+        const { entity, props: p, parts, icons } = b;
         let key = mode.classify(p);
         if (!mode.classes.some(c => c.key === key)) key = "other";
         const cls = mode.classes.find(c => c.key === key);
-        entity.polygon.material = cls.cesiumColor;
+        b.baseColor = cls.cesiumColor;
+        if (!b.material) attachHoverStyle(b);   // once: a color that lights up while hovered
 
         const groups = SHOW_FILTERS.filter(f => f.match(p));
         for (const f of groups) filterCounts[f.key] = (filterCounts[f.key] || 0) + 1;
@@ -1764,7 +1865,7 @@
 
         if (passesFilters) counts[key] = (counts[key] || 0) + 1;  // legend counts ignore legend toggles
         entity.show = passesFilters && !off.has(key);
-        for (const part of parts) { part.polygon.material = cls.cesiumColor; part.show = entity.show; }
+        for (const part of parts) part.show = entity.show;
         for (const icon of icons) icon.show = entity.show;
         if (entity.show) shown++;
       }
@@ -1984,6 +2085,184 @@
     el("search").addEventListener("keydown", e => {
       if (e.key === "Enter") el("searchResults").querySelector(".search-result:not(.none)")?.click();
       if (e.key === "Escape") { e.target.value = ""; el("searchResults").innerHTML = ""; }
+    });
+
+    // ===== STREET VIEW =====
+    // A toolbar button (walking person): click it, then click a spot on the map, and the
+    // camera glides down to eye height there. Drag to look around, W A S D / arrow keys
+    // to walk (Shift to go faster), Esc or "Exit" to fly back to where you were.
+    // Cesium's own camera controls are made for flying, so they're paused while walking.
+    // With a Cesium token the ground switches to aerial photos while in street view.
+    const EYE_HEIGHT_M = 1.8;                     // camera height above the ground
+    const WALK_SPEED = 5, RUN_SPEED = 20;         // meters per second (Shift = run)
+    const LOOK_SPEED = Cesium.Math.toRadians(0.15);   // turn per pixel dragged
+    const MAX_PITCH = Cesium.Math.toRadians(80);  // how far up/down you can look
+    const EARTH_R = 6378137;                      // meters, to turn steps into lat/lon
+    const street = {
+      mode: "off",                // "off" | "picking" | "flying" | "walking"
+      saved: null,                // the view to go back to
+      lon: 0, lat: 0, ground: 0, heading: 0, pitch: 0,
+      keys: new Set(), run: false, drag: null, last: 0, aerial: null,
+    };
+
+    const streetBtn = document.createElement("button");
+    streetBtn.type = "button";
+    streetBtn.className = "cesium-button cesium-toolbar-button street-btn";
+    streetBtn.title = "Street view: stand on the street";
+    streetBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="13" cy="4" r="2"/>` +
+      `<path d="M9.8 8.9 7 23h2.1l1.8-8 2.1 2v6h2v-7.5l-2.1-2 .6-3C14.8 12 16.8 13 19 13v-2c-1.9 0-3.5-1-4.3-2.4l-1-1.6` +
+      `c-.4-.6-1-1-1.7-1-.3 0-.5.1-.8.1L6 8.3V13h2V9.6l1.8-.7"/></svg>`;
+    viewer.container.querySelector(".cesium-viewer-toolbar").prepend(streetBtn);
+
+    const streetBar = document.createElement("div");
+    streetBar.id = "streetBar";
+    streetBar.hidden = true;
+    viewer.container.appendChild(streetBar);
+    function showStreetBar(html, buttonText) {
+      streetBar.innerHTML = `<span>${html}</span>` + (buttonText ? `<button type="button">${buttonText}</button>` : "");
+      streetBar.querySelector("button")?.addEventListener("click", () => exitStreetView(true));
+      streetBar.hidden = false;
+    }
+    const WALK_HELP = `<b>Street view</b> · Drag to look around · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or ` +
+      `arrow keys to walk · <kbd>Shift</kbd> to go faster · <kbd>Esc</kbd> to exit`;
+
+    // Roof icons (landmark, railroad) normally show through everything so they're easy to
+    // spot from the air; at street level they'd float through walls, so let buildings hide them
+    function setRoofIconsSeeThrough(seeThrough) {
+      const distance = seeThrough ? Number.POSITIVE_INFINITY : 0;
+      for (const b of buildings) for (const icon of b.icons) icon.billboard.disableDepthTestDistance = distance;
+    }
+
+    function startPickingSpot() {
+      street.mode = "picking";
+      streetBtn.classList.add("active");
+      canvas.style.cursor = "crosshair";
+      showStreetBar("Click a spot on the map to stand there.", "Cancel");
+    }
+
+    // Clicking the map while picking: find the ground there and glide down to it
+    const streetClicks = new Cesium.ScreenSpaceEventHandler(canvas);
+    streetClicks.setInputAction(async click => {
+      if (street.mode !== "picking") return;
+      viewer.selectedEntity = undefined;   // this click picks a spot, it doesn't open a popup
+      const spot = viewer.scene.globe.pick(viewer.camera.getPickRay(click.position), viewer.scene);
+      if (!spot) { showStreetBar("Couldn't find the ground there. Try another spot.", "Cancel"); return; }
+      street.mode = "flying";
+      const carto = Cesium.Cartographic.fromCartesian(spot);
+      const provider = await terrainProvider();
+      if (provider) {
+        try { await Cesium.sampleTerrainMostDetailed(provider, [carto]); } catch (err) { /* keep the picked height */ }
+      }
+      enterStreetView(carto);
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+    function enterStreetView(carto) {
+      const cam = viewer.camera;
+      street.saved = {
+        destination: cam.positionWC.clone(),
+        orientation: { heading: cam.heading, pitch: cam.pitch, roll: cam.roll },
+      };
+      Object.assign(street, { lon: carto.longitude, lat: carto.latitude, ground: carto.height || 0,
+                              heading: cam.heading, pitch: Cesium.Math.toRadians(-3) });
+      viewer.scene.screenSpaceCameraController.enableInputs = false;
+      canvas.style.cursor = "";
+      setRoofIconsSeeThrough(false);
+      if (hasToken && !street.aerial) {
+        street.aerial = viewer.imageryLayers.add(
+          Cesium.ImageryLayer.fromWorldImagery({ style: Cesium.IonWorldImageryStyle.AERIAL }));
+      }
+      showStreetBar("Going down to street level…", "Exit");
+      const land = () => {
+        if (street.mode !== "flying") return;
+        street.mode = "walking";
+        street.last = performance.now();
+        showStreetBar(WALK_HELP, "Exit");
+      };
+      cam.flyTo({
+        destination: Cesium.Cartesian3.fromRadians(street.lon, street.lat, street.ground + EYE_HEIGHT_M),
+        orientation: { heading: street.heading, pitch: street.pitch, roll: 0 },
+        duration: 2.5, complete: land, cancel: land,
+      });
+    }
+
+    function exitStreetView(flyBack) {
+      if (street.mode === "off") return;
+      const wasPicking = street.mode === "picking";
+      if (street.mode === "flying") viewer.camera.cancelFlight();
+      street.mode = "off";
+      street.keys.clear();
+      street.drag = null;
+      const controls = viewer.scene.screenSpaceCameraController;
+      controls.enableInputs = true;
+      if (street.aerial) { viewer.imageryLayers.remove(street.aerial, true); street.aerial = null; }
+      setRoofIconsSeeThrough(true);
+      streetBtn.classList.remove("active");
+      streetBar.hidden = true;
+      canvas.style.cursor = "";
+      if (flyBack && !wasPicking && street.saved) {
+        const restore = () => { if (street.mode === "off") controls.enableInputs = true; };
+        viewer.camera.flyTo({ ...street.saved, duration: 1.5, complete: restore, cancel: restore });
+      }
+    }
+
+    streetBtn.addEventListener("click", () => (street.mode === "off" ? startPickingSpot() : exitStreetView(true)));
+
+    // Keys: walking, and Esc to leave (ignored while typing in the search box)
+    const WALK_KEYS = { w: "f", arrowup: "f", s: "b", arrowdown: "b", a: "l", arrowleft: "l", d: "r", arrowright: "r" };
+    window.addEventListener("keydown", e => {
+      if (street.mode === "off" || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+      if (e.key === "Escape") { exitStreetView(true); return; }
+      const dir = WALK_KEYS[e.key.toLowerCase()];
+      if (dir && street.mode === "walking") { street.keys.add(dir); e.preventDefault(); }
+      street.run = e.shiftKey;
+    });
+    window.addEventListener("keyup", e => {
+      const dir = WALK_KEYS[e.key.toLowerCase()];
+      if (dir) street.keys.delete(dir);
+      street.run = e.shiftKey;
+    });
+    window.addEventListener("blur", () => street.keys.clear());
+
+    // Drag to look around (like grabbing the view: drag left to turn right)
+    canvas.addEventListener("pointerdown", e => {
+      if (street.mode !== "walking" || e.button !== 0) return;
+      street.drag = { x: e.clientX, y: e.clientY };
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* keep looking without capture */ }
+    });
+    canvas.addEventListener("pointermove", e => {
+      if (!street.drag) return;
+      street.heading = Cesium.Math.zeroToTwoPi(street.heading - (e.clientX - street.drag.x) * LOOK_SPEED);
+      street.pitch = Cesium.Math.clamp(street.pitch + (e.clientY - street.drag.y) * LOOK_SPEED, -MAX_PITCH, MAX_PITCH);
+      street.drag = { x: e.clientX, y: e.clientY };
+    });
+    const endDrag = () => { street.drag = null; };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", endDrag);
+
+    // Every frame while walking: step along the ground and keep eye height above the terrain
+    viewer.scene.preRender.addEventListener(() => {
+      if (street.mode !== "walking") return;
+      // Cesium switches its own controls back on after a camera flight: keep them off while walking
+      viewer.scene.screenSpaceCameraController.enableInputs = false;
+      const now = performance.now();
+      const dt = Math.min((now - street.last) / 1000, 0.25);  // seconds (capped so a pause doesn't jump you ahead)
+      street.last = now;
+      const f = (street.keys.has("f") ? 1 : 0) - (street.keys.has("b") ? 1 : 0);
+      const r = (street.keys.has("r") ? 1 : 0) - (street.keys.has("l") ? 1 : 0);
+      if (f || r) {
+        const step = (street.run ? RUN_SPEED : WALK_SPEED) * dt / Math.hypot(f, r);
+        const h = street.heading;   // clockwise from north
+        const north = step * (f * Math.cos(h) - r * Math.sin(h));
+        const east = step * (f * Math.sin(h) + r * Math.cos(h));
+        street.lat += north / EARTH_R;
+        street.lon += east / (EARTH_R * Math.cos(street.lat));
+      }
+      const ground = viewer.scene.globe.getHeight(new Cesium.Cartographic(street.lon, street.lat));
+      if (ground !== undefined) street.ground = ground;   // keep the last height until the tile loads
+      viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromRadians(street.lon, street.lat, street.ground + EYE_HEIGHT_M),
+        orientation: { heading: street.heading, pitch: street.pitch, roll: 0 },
+      });
     });
 
     // Wire up the panel controls
